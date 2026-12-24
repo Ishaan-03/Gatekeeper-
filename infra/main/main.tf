@@ -63,7 +63,7 @@ output "ecr_repository_url" {
 variable "github_repo" {
   description = "GitHub repo allowed to push images, as owner/name"
   type        = string
-  default     = "Ishaan-03/Gatekeeper-"
+  default     = "Ishaan-03@166810647/Gatekeeper-@1456624138"
 }
 
 data "aws_iam_openid_connect_provider" "github" {
