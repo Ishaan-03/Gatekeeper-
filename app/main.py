@@ -15,7 +15,7 @@ def ping():
         ipaddress.ip_address(host)
     except ValueError:
         return jsonify(error="host must be a valid IP address"), 400
-    out = subprocess.run(f"ping -c 1 {host}", shell=True, capture_output=True, text=True, timeout=5)
+    out = subprocess.run(["ping", "-c", "1", host], capture_output=True, text=True, timeout=5)
     return jsonify(output=out.stdout)
 
 
