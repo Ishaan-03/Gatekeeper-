@@ -152,4 +152,20 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - run: echo "get a boarding pass, assume the Day 2 role, push to ECR"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-west-3
+      - name: Push the scanned image to ECR
+        env:
+          REGISTRY: 843109108746.dkr.ecr.eu-west-3.amazonaws.com
+          LOCAL_IMAGE: gatekeeper:${{ github.sha }}
+          ECR_IMAGE: 843109108746.dkr.ecr.eu-west-3.amazonaws.com/gatekeeper2:${{ github.sha }}
+        run: |
+          aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin "$REGISTRY"
+          docker load -i image.tar
+          docker tag "$LOCAL_IMAGE" "$ECR_IMAGE"
+          docker push "$ECR_IMAGE"
