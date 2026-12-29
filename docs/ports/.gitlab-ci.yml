@@ -1,0 +1,119 @@
+# GitLab CI version of .github/workflows/gatekeeper.yml
+# Written to compare the two tools. It has not been run.
+# AWS would need GitLab added as an OIDC provider, and a role that trusts
+# only this project's main branch. Set PIPELINE_ROLE_ARN and REGISTRY in the
+# project's CI/CD variables. In real use, pin the job images by digest.
+
+stages: [check, build, dast, publish]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main"
+
+variables:
+  GITLEAKS_VERSION: "8.21.2"
+  GITLEAKS_SHA256: "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba"
+  SEMGREP_VERSION: "1.178.0"
+  CHECKOV_VERSION: "3.3.19"
+  TRIVY_VERSION: "0.71.2"
+  TRIVY_SHA256: "0510e71e2fd39bf863856d499c8dc19feb4e7336546394c502a8f5cc7ab27460"
+  ZAP_IMAGE: "ghcr.io/zaproxy/zaproxy:stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+  IMAGE: "gatekeeper:$CI_COMMIT_SHA"
+
+.install_trivy: &install_trivy
+  - curl -fsSL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+  - echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum -c -
+  - tar -xzf trivy.tar.gz -C /usr/local/bin trivy
+
+.docker:
+  image: docker:28
+  services: ["docker:28-dind"]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+
+secrets:
+  stage: check
+  image: ubuntu:24.04
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - apt-get update -qq && apt-get install -y -qq curl git ca-certificates
+    - curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+    - echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+    - tar -xzf gitleaks.tar.gz -C /usr/local/bin gitleaks
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - gitleaks git -v --redact
+
+sast:
+  stage: check
+  image: python:3.13-slim
+  script:
+    - pip install --quiet "semgrep==${SEMGREP_VERSION}"
+    - semgrep scan --config p/python --config p/flask --metrics=off --error app/
+
+iac:
+  stage: check
+  image: python:3.13-slim
+  script:
+    - pip install --quiet "checkov==${CHECKOV_VERSION}"
+    - checkov -d . --framework terraform dockerfile gitlab_ci --quiet --compact
+
+sca:
+  stage: check
+  image: ubuntu:24.04
+  script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates
+    - *install_trivy
+    - trivy fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 app/
+
+build-scan:
+  extends: .docker
+  stage: build
+  needs: [secrets, sast, iac, sca]
+  script:
+    - apk add --no-cache curl
+    - *install_trivy
+    - docker build -t "$IMAGE" .
+    - trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+    - trivy image --format cyclonedx --output sbom.cdx.json "$IMAGE"
+    - docker save "$IMAGE" -o image.tar
+  artifacts:
+    paths: [image.tar, sbom.cdx.json]
+    expire_in: 1 day
+
+dast:
+  extends: .docker
+  stage: dast
+  needs: [build-scan]
+  script:
+    - docker load -i image.tar
+    - docker network create zapnet
+    - docker run -d --name gk --network zapnet "$IMAGE"
+    - sleep 5
+    - mkdir -p zap && chmod 777 zap
+    - printf '10049\tIGNORE\t(Non-Storable Content)\n' > zap/rules.conf
+    - docker run --rm --network zapnet -v "$PWD/zap:/zap/wrk:rw" "$ZAP_IMAGE" zap-baseline.py -t http://gk:8080/health -c rules.conf -r report.html
+  artifacts:
+    when: always
+    paths: [zap/report.html]
+    expire_in: 1 week
+
+publish:
+  extends: .docker
+  stage: publish
+  needs: [build-scan, dast]
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  script:
+    - apk add --no-cache aws-cli
+    - echo "$AWS_ID_TOKEN" > /tmp/aws-token
+    - export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/aws-token
+    - export AWS_ROLE_ARN="$PIPELINE_ROLE_ARN"
+    - aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin "$REGISTRY"
+    - docker load -i image.tar
+    - docker tag "$IMAGE" "$REGISTRY/gatekeeper2:$CI_COMMIT_SHA"
+    - docker push "$REGISTRY/gatekeeper2:$CI_COMMIT_SHA"

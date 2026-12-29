@@ -1,0 +1,115 @@
+// Jenkins version of .github/workflows/gatekeeper.yml
+// Written to compare the two tools. It has not been run.
+// Needs: a multibranch pipeline, one Linux agent labelled "docker" with Docker,
+// curl, python3-venv and the AWS CLI, and the OpenID Connect Provider plugin
+// with a "file" id token credential called aws-oidc (audience sts.amazonaws.com).
+// AWS would need a role that trusts only this Jenkins job.
+
+pipeline {
+  agent { label 'docker' }
+
+  environment {
+    GITLEAKS_VERSION = '8.21.2'
+    GITLEAKS_SHA256  = '5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba'
+    SEMGREP_VERSION  = '1.178.0'
+    CHECKOV_VERSION  = '3.3.19'
+    TRIVY_VERSION    = '0.71.2'
+    TRIVY_SHA256     = '0510e71e2fd39bf863856d499c8dc19feb4e7336546394c502a8f5cc7ab27460'
+    ZAP_IMAGE        = 'ghcr.io/zaproxy/zaproxy:stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c'
+    IMAGE            = "gatekeeper:${env.GIT_COMMIT}"
+  }
+
+  stages {
+    stage('Checks') {
+      parallel {
+        stage('secrets') {
+          steps {
+            sh '''
+              mkdir -p "$WORKSPACE_TMP/bin"
+              curl -fsSL -o "$WORKSPACE_TMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+              echo "${GITLEAKS_SHA256}  $WORKSPACE_TMP/gitleaks.tar.gz" | sha256sum --check
+              tar -xzf "$WORKSPACE_TMP/gitleaks.tar.gz" -C "$WORKSPACE_TMP/bin" gitleaks
+              "$WORKSPACE_TMP/bin/gitleaks" git -v --redact
+            '''
+          }
+        }
+        stage('sast') {
+          steps {
+            sh '''
+              python3 -m venv "$WORKSPACE_TMP/venv-sast"
+              "$WORKSPACE_TMP/venv-sast/bin/pip" install --quiet "semgrep==${SEMGREP_VERSION}"
+              "$WORKSPACE_TMP/venv-sast/bin/semgrep" scan --config p/python --config p/flask --metrics=off --error app/
+            '''
+          }
+        }
+        stage('iac') {
+          steps {
+            sh '''
+              python3 -m venv "$WORKSPACE_TMP/venv-iac"
+              "$WORKSPACE_TMP/venv-iac/bin/pip" install --quiet "checkov==${CHECKOV_VERSION}"
+              "$WORKSPACE_TMP/venv-iac/bin/checkov" -d . --framework terraform dockerfile --quiet --compact
+            '''
+          }
+        }
+        stage('sca') {
+          steps {
+            sh '''
+              mkdir -p "$WORKSPACE_TMP/bin"
+              curl -fsSL -o "$WORKSPACE_TMP/trivy.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+              echo "${TRIVY_SHA256}  $WORKSPACE_TMP/trivy.tar.gz" | sha256sum --check
+              tar -xzf "$WORKSPACE_TMP/trivy.tar.gz" -C "$WORKSPACE_TMP/bin" trivy
+              "$WORKSPACE_TMP/bin/trivy" fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 app/
+            '''
+          }
+        }
+      }
+    }
+
+    stage('build-scan') {
+      steps {
+        sh '''
+          docker build -t "$IMAGE" .
+          "$WORKSPACE_TMP/bin/trivy" image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+          "$WORKSPACE_TMP/bin/trivy" image --format cyclonedx --output sbom.cdx.json "$IMAGE"
+        '''
+        archiveArtifacts artifacts: 'sbom.cdx.json'
+      }
+    }
+
+    stage('dast') {
+      steps {
+        sh '''
+          docker network create "zap-$BUILD_NUMBER"
+          docker run -d --name "gk-$BUILD_NUMBER" --network "zap-$BUILD_NUMBER" --network-alias gk "$IMAGE"
+          sleep 5
+          mkdir -p zap && chmod 777 zap
+          printf '10049\\tIGNORE\\t(Non-Storable Content)\\n' > zap/rules.conf
+          docker run --rm --network "zap-$BUILD_NUMBER" -v "$WORKSPACE/zap:/zap/wrk:rw" "$ZAP_IMAGE" zap-baseline.py -t http://gk:8080/health -c rules.conf -r report.html
+        '''
+      }
+      post {
+        always {
+          sh 'docker rm -f "gk-$BUILD_NUMBER" || true; docker network rm "zap-$BUILD_NUMBER" || true'
+          archiveArtifacts artifacts: 'zap/report.html', allowEmptyArchive: true
+        }
+      }
+    }
+
+    stage('publish') {
+      when { branch 'main' }
+      environment {
+        AWS_ROLE_ARN = 'arn:aws:iam::ACCOUNT_ID:role/JENKINS_ROLE'
+        REGISTRY     = 'ACCOUNT_ID.dkr.ecr.eu-west-3.amazonaws.com'
+      }
+      steps {
+        withCredentials([file(credentialsId: 'aws-oidc', variable: 'AWS_WEB_IDENTITY_TOKEN_FILE')]) {
+          sh '''
+            aws ecr get-login-password --region eu-west-3 | docker login --username AWS --password-stdin "$REGISTRY"
+            docker tag "$IMAGE" "$REGISTRY/gatekeeper2:$GIT_COMMIT"
+            docker push "$REGISTRY/gatekeeper2:$GIT_COMMIT"
+          '''
+        }
+      }
+    }
+  }
+}
